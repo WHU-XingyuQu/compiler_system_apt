@@ -95,17 +95,20 @@ class Emitter {
 public:
     std::string run(std::vector<ir::Function> functions, bool optimize) {
         optimize_ = optimize;
-        out_ << ".option nopic\n.text\n";
+        rawLine(".option nopic"); rawLine(".text");
         for (auto& function : functions) {
             if (optimize_) ir::optimize(function);
             emitFunction(function);
         }
-        out_ << ".section .note.GNU-stack,\"\",@progbits\n";
-        return out_.str();
+        rawLine(".section .note.GNU-stack,\"\",@progbits");
+        std::ostringstream output;
+        for (const auto& text : lines_) output << text << '\n';
+        return output.str();
     }
 
 private:
-    void line(const std::string& text) { out_ << "    " << text << '\n'; }
+    void rawLine(const std::string& text) { lines_.push_back(text); }
+    void line(const std::string& text) { rawLine("    " + text); }
     void move(const std::string& dest, const std::string& source) {
         if (dest != source) line("mv " + dest + ", " + source);
     }
@@ -130,8 +133,25 @@ private:
     }
     void write(int reg, const std::string& source) {
         if (reg < 0 || !allocation_.used[reg]) return;
-        if (allocation_.colors[reg] >= 0) move(registers[allocation_.colors[reg]], source);
-        else memory("sw", source, slots_[reg]);
+        if (allocation_.colors[reg] < 0) { memory("sw", source, slots_[reg]); return; }
+        const auto& destination = registers[allocation_.colors[reg]];
+        // t0 dies at this IR result boundary. Let its last producer write the
+        // allocated register directly, including the last step of a sequence.
+        if (optimize_ && source == "t0" && !lines_.empty()) {
+            auto& previous = lines_.back();
+            const auto operand = previous.find(' ', 4);
+            static const std::set<std::string> producers{
+                "li", "lw", "mv", "addw", "subw", "mulw", "divw", "remw",
+                "negw", "seqz", "snez", "slt", "xor", "xori", "addiw",
+                "slliw", "srliw", "sraiw", "srai", "mul", "and", "andi",
+            };
+            if (operand != std::string::npos && previous.compare(operand + 1, 3, "t0,") == 0 &&
+                producers.count(previous.substr(4, operand - 4))) {
+                previous.replace(operand + 1, 2, destination);
+                return;
+            }
+        }
+        move(destination, source);
     }
     void adjustStack(int bytes) {
         if (small(bytes)) line("addi sp, sp, " + std::to_string(bytes));
@@ -160,7 +180,8 @@ private:
         if (hasCalls) { saves.push_back({"ra", offset}); offset += 8; }
         for (int color : saved) { saves.push_back({registers[color], offset}); offset += 8; }
         frameBytes_ = align16(offset);
-        out_ << "\n.globl " << function.name << "\n.type " << function.name << ", @function\n" << function.name << ":\n";
+        rawLine(""); rawLine(".globl " + function.name);
+        rawLine(".type " + function.name + ", @function"); rawLine(function.name + ":");
         adjustStack(-frameBytes_);
         for (const auto& [reg, slot] : saves) memory("sd", reg, slot);
         move("s0", "sp");
@@ -175,10 +196,10 @@ private:
             memory("lw", "t0", parameterBase + index * 8); write(function.parameters[index], "t0");
         }
         for (int index = 0; index < static_cast<int>(function.code.size()); ++index) emit(function.code[index], index);
-        out_ << epilogue() << ":\n";
+        rawLine(epilogue() + ":");
         for (auto save = saves.rbegin(); save != saves.rend(); ++save) memory("ld", save->first, save->second);
         adjustStack(frameBytes_); line("ret");
-        out_ << ".size " << function.name << ", .-" << function.name << '\n';
+        rawLine(".size " + function.name + ", .-" + function.name);
     }
 
     void constantDivision(const std::string& source, std::int32_t divisor, bool nonnegative) {
@@ -258,7 +279,7 @@ private:
 
     void emit(const Instruction& i, int index) {
         switch (i.op) {
-        case Op::Label: out_ << label(i.target) << ":\n"; return;
+        case Op::Label: rawLine(label(i.target) + ":"); return;
         case Op::Jump:
             if (index + 1 == static_cast<int>(function_->code.size()) ||
                 function_->code[index + 1].op != Op::Label || function_->code[index + 1].target != i.target)
@@ -301,7 +322,7 @@ private:
         }
     }
 
-    std::ostringstream out_;
+    std::vector<std::string> lines_;
     const ir::Function* function_ = nullptr;
     Allocation allocation_;
     std::vector<int> slots_;
