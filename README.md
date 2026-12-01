@@ -1,6 +1,6 @@
-# ToyC 编译器前端
+# ToyC 编译器
 
-`compiler -token` 执行词法分析。`compiler -ast` 复用同一个 Lexer，构造抽象语法树（AST），再检查名称、类型和控制流。
+`compiler -token` 执行词法分析。`compiler -ast` 构造抽象语法树（AST），再检查名称、类型和控制流。`compiler -asm` 在同一前端上生成 RISC-V64 汇编；`compiler -asm -opt` 启用中间代码优化和寄存器分配。编译器主体使用 C++17，构建时只依赖标准库和 CMake。
 
 ## 构建与运行
 
@@ -11,6 +11,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ./build/compiler -token < input.c
 ./build/compiler -ast < input.c
+./build/compiler -asm < input.c > build/input.s
+./build/compiler -asm -opt < input.c > build/input-opt.s
 ```
 
 ```c
@@ -24,19 +26,24 @@ int main() {
 
 | 阅读顺序 | 文件 | 接收和交出的数据 |
 | --- | --- | --- |
-| 1 | [main.cpp](src/main.cpp#L62) | 从标准输入读取源码，调用 Lexer，按命令行参数选择打印 token 或检查程序 |
+| 1 | [main.cpp](src/main.cpp#L80) | 从标准输入读取源码，按参数选择打印 token、检查程序或输出汇编 |
 | 2 | [token.hpp](src/token.hpp) · [lexer.hpp](src/lexer.hpp) · [lexer.cpp](src/lexer.cpp#L56) | 把源字符切成带类别、原文和位置的 token，并收集词法诊断 |
 | 3 | [parser.hpp](src/parser.hpp) · [parser.cpp](src/parser.cpp#L22) · [ast.hpp](src/ast.hpp) | 从 token 构造函数、语句和表达式的 AST，并收集语法诊断 |
 | 4 | [semantic.hpp](src/semantic.hpp) · [semantic.cpp](src/semantic.cpp#L50) | 遍历 AST，检查声明、作用域、类型和控制流，返回语义诊断 |
-| 构建与验收 | [CMakeLists.txt](CMakeLists.txt) · [check_frontend.py](tools/check_frontend.py) | 构建 `compiler`，用课程样例 ZIP 对照预期输出 |
+| 5 | [ir.hpp](src/ir.hpp) · [ir.cpp](src/ir.cpp) | 将 AST 展开为虚拟寄存器上的三地址指令和控制流 |
+| 6 | [optimize.cpp](src/optimize.cpp) | 常量传播、公共表达式复用、死代码清理、循环不变量外提与范围分析 |
+| 7 | [codegen.hpp](src/codegen.hpp) · [codegen.cpp](src/codegen.cpp) | 分配寄存器和栈槽，按 RV64 ABI 输出汇编 |
+| 本地运行库 | [runtime/toyc.S](runtime/toyc.S) | 用 Linux 系统调用实现 `_start`、`getint` 和 `putint`，用于本地验证 |
+| 构建与验收 | [CMakeLists.txt](CMakeLists.txt) · [check_frontend.py](tools/check_frontend.py) · [check_codegen.py](tools/check_codegen.py) · [check_backend_edges.py](tools/check_backend_edges.py) | 构建 `compiler`，直接读取课程 ZIP，验证输出、退出值和调用约定 |
 
 ## 1. 入口读取源码并分发
 
-`main()` 持有完整的 `source`。一个 token 的 `text` 是一段 `std::string_view`，指向这份源字符串。Parser 也可以通过 token 引用原文，因为整个处理过程都发生在 `source` 的生命周期内。[入口源码](src/main.cpp#L69)
+`main()` 持有完整的 `source`。一个 token 的 `text` 是一段 `std::string_view`，指向这份源字符串。Parser 也可以通过 token 引用原文，因为整个处理过程都发生在 `source` 的生命周期内。[入口源码](src/main.cpp#L94)
 
 ```cpp
 const std::string source{std::istreambuf_iterator<char>(std::cin), {}};
 const auto lexed = toyc::lex(source);
+if (mode == "-asm") return compileProgram(lexed, optimize);
 if (mode == "-token") printTokens(lexed);
 else checkProgram(lexed);
 ```
@@ -249,6 +256,148 @@ if (errors.empty()) {
 }
 ```
 
+## 6. 将 AST 展开为三地址指令
+
+`compileProgram()` 完成词法、语法和语义检查后调用 `generateAssembly()`。后端先执行 `ir::lower()`，再根据 `-opt` 选择是否优化，最后输出汇编。正常的 `-asm` 路径只向标准输出写汇编，诊断写到标准错误。
+
+```cpp
+std::string generateAssembly(const Program& program, bool optimize) {
+    return Emitter().run(ir::lower(program, optimize), optimize);
+}
+```
+
+### 虚拟寄存器与作用域
+
+`Value` 表示一个 32 位立即数或一个虚拟寄存器。`Instruction` 保存操作、结果、操作数和跳转目标，函数保存参数寄存器列表和指令序列。这里的虚拟寄存器是中间代码中的编号，稍后才映射到真实寄存器或栈槽。
+
+```cpp
+struct Value {
+    int reg = -1;
+    std::int32_t constant = 0;
+    static Value immediate(std::int32_t value) { return {-1, value}; }
+    static Value temporary(int reg) { return {reg, 0}; }
+    bool isConstant() const { return reg < 0; }
+};
+```
+
+`Lowerer` 为变量分配可重复赋值的虚拟寄存器，为表达式结果分配新编号。作用域栈把名称映射到 `Value`，进入嵌套块时压栈，离开时弹栈。因此两个同名的 `x` 可以对应不同编号；`Assign` 通过内层优先查找，更新当前可见变量。
+
+贯穿示例中的声明与返回，可以理解为以下指令。这里用 `v0` 等名称帮助阅读，实际结构中保存整数编号。
+
+```text
+v1 = Mul 3, 4
+v2 = Add 2, v1
+v0 = Copy v2             # 局部变量 x
+Return v0
+```
+
+`operation()` 创建表达式结果，`copy()` 完成变量初始化、赋值和内联返回值传递。语句块按源码顺序展开，分隔符已经由 AST 结构体现。
+
+### 短路、循环和返回
+
+`condition(expr, yes, no)` 接收真、假两个出口，直接生成分支。对 `a && b`，先判断 `a`，为真时才进入 `b`；对 `a || b`，为假时才进入 `b`。逻辑非交换两个出口。普通关系比较直接生成带比较条件的 `Branch`。
+
+```cpp
+const int middle = label();
+condition(*binary->left, kind == Kind::And ? middle : yes,
+          kind == Kind::And ? no : middle);
+mark(middle);
+condition(*binary->right, yes, no);
+```
+
+例如 `x != 0 && 12 / x > 1` 先生成 `x != 0` 的分支，除法只在真出口执行。逻辑表达式需要作为值时，在真、假出口分别写入 `1`、`0`，再汇合。这样条件分支和表达式求值共享同一套短路规则。
+
+`while` 对应条件头、循环体、出口三个标签。`loops_` 栈记录当前循环的条件头和出口；`continue` 跳到栈顶条件头，`break` 跳到栈顶出口，所以嵌套循环能够独立处理跳转。普通 `return` 生成 `Return` 指令，汇编阶段统一跳到函数尾声。
+
+### 内联与尾递归
+
+开启 `-opt` 时，`expressionValue(Call)` 可以直接展开被调用函数：先读取实参，再建立新的形参绑定和局部作用域，使用独立返回值寄存器、退出标签收集结果。活动调用栈避免递归内联，深度和指令数限制控制展开规模。函数实参先保存到临时值，保留嵌套调用的中间结果。
+
+对当前函数的尾递归，`statementValue(Return)` 先计算并保存全部新实参，再同时更新参数对应的虚拟寄存器，跳回函数体入口。例如 `return walk(n - 1, next, slope);` 可以变成更新参数后的循环，省去每轮调用的栈帧。
+
+## 7. 在中间代码上优化
+
+`controlFlow()` 以标签、分支和返回划分基本块，建立前驱、后继关系。`liveness()` 从后向前计算活跃变量：某条指令定义的结果会覆盖旧值，指令使用的操作数则必须在之前保持有效。
+
+```cpp
+if (i.dest >= 0) live[i.dest] = false;
+for (int reg : uses(i)) live[reg] = true;
+```
+
+`optimize()` 组合以下步骤：
+
+| 函数 | 处理内容 | 保证条件 |
+| --- | --- | --- |
+| `simplify()` | 常量折叠、复制传播、代数恒等式和公共表达式复用 | 修改变量时使相关别名和表达式版本失效；只通过已访问的单前驱块继承可用值 |
+| `unreachable()` | 删除常量分支和返回之后不可达的块 | 从入口沿控制流图遍历，只保留可达块 |
+| `deadValues()` | 删除结果未被使用的纯计算 | 使用活跃性结果；保留函数调用等有副作用的指令 |
+| `emptyCountedLoop()` | 删除结果不再使用的有限计数循环 | 单一条件、单一步长 `+1` 更新、常量界限、无外部可见写入和调用 |
+| `hoist()` | 将循环中不变的计算移到循环头之前 | 结果在整个函数中只有一个定义，操作数在循环内不变；调用保留在原位置 |
+| `operandRanges()` | 根据整数运算和分支边界估计操作数范围 | 控制流汇合取范围并集，循环使用扩宽保证收敛，溢出时回到完整 32 位范围 |
+
+例如 `2 + 3 * 4` 会折叠为立即数 `14`。`if (0)` 对应的块会被清理。循环内只参与死计算的变量先被删除，再检查剩余计数循环是否也满足删除条件。内联暴露的纯计算若只依赖循环外的 `seed`，可以由 `hoist()` 移到循环前计算。
+
+范围分析为指令选择提供依据：当被除数已证明非负时，除以二的幂可以用移位，模二的幂可以用按位与；一般有符号除模仍保留向零截断规则。常数除法使用乘法、移位和符号修正构造商，取模再按 `余数 = 原数 - 商 × 除数` 计算。
+
+## 8. 分配寄存器并生成 RISC-V64 汇编
+
+### 活跃性与调用约定
+
+不带 `-opt` 时，所有被使用的虚拟寄存器都放在栈槽中，便于逐条对照中间代码。带 `-opt` 时，`allocate()` 根据活跃性建立冲突图：同时需要保存的值不能使用同一个物理寄存器。按使用频率和冲突程度贪心分配，放不下的值仍保存在栈中。
+
+```cpp
+if (i.dest >= 0) {
+    for (int reg = 0; reg < count; ++reg)
+        if (live.after[index][reg]) interfere(i.dest, reg);
+}
+```
+
+后端保留 `t0`—`t3` 作为指令选择的临时寄存器。跨越函数调用仍然活跃的值只分配到 `s1`—`s11` 或栈槽；其他值还可以使用 `t4`—`t6`、`a0`—`a7`。被使用的 `s` 寄存器在序言保存，在尾声恢复。
+
+函数调用遵守 RV64 整数调用约定：
+
+- 前 8 个整数参数通过 `a0`—`a7` 传递，后续参数从调用时的 `0(sp)` 起，每个占 8 字节。
+- 返回值使用 `a0`。ToyC 的 `int` 为 32 位，传递时保留符号扩展。
+- 栈向低地址增长，函数栈帧按 16 字节对齐。
+- 普通调用保存 `ra`，尾递归转循环后复用本次栈帧。
+
+调用前先把全部实参暂存到出参区，再加载 `a0`—`a7`。这样实参原本处于这些寄存器中时也能正确交换，不会被前一个参数的搬移覆盖。被调函数同样先保存所有寄存器形参，再分配到各自的位置。第 9 个及以后的形参通过“本函数帧大小 + 传入参数偏移”读取。
+
+### 栈槽和整数指令
+
+函数执行期间 `sp` 保持固定，栈帧依次安排出参区、形参暂存区、溢出槽及保存寄存器。`memory()` 统一处理栈访问：偏移位于 `[-2048, 2047]` 时直接使用访存指令，超出时先计算地址。
+
+```cpp
+if (small(offset)) {
+    line(opcode + " " + reg + ", " + std::to_string(offset) + "(sp)");
+} else {
+    line("li t2, " + std::to_string(offset));
+    line("add t2, sp, t2");
+    line(opcode + " " + reg + ", 0(t2)");
+}
+```
+
+整数值使用 `lw/sw` 访问栈槽，返回地址和保存寄存器使用 `ld/sd`。算术使用 `addw/subw/mulw/divw/remw` 等 32 位指令，结果符号扩展到 64 位。比较、逻辑非使用比较指令，分支直接使用 `blt/bge/beq/bne`。标签以函数名区分，避免不同函数的局部标签冲突。
+
+以贯穿示例为例，优化后计算过程可归结为装入 `14` 并把它交给返回寄存器；函数序言、尾声继续遵守栈和寄存器保存规则。
+
+ABI 和指令语义参考 [RISC-V psABI](https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/master/riscv-cc.adoc) 与 [RV64I 指令规范](https://docs.riscv.org/reference/isa/unpriv/rv64.html)。
+
+### 链接和执行生成程序
+
+本地运行需要 RISC-V64 交叉工具链及 `qemu-riscv64`。项目自带的 `runtime/toyc.S` 使用 Linux 的 `read/write/exit` 系统调用，`getint` 读入有符号十进制整数，`putint` 输出整数且不附加换行。
+
+```sh
+./build/compiler -asm -opt < input.c > build/input.s
+riscv64-linux-gnu-gcc -march=rv64gc -mabi=lp64d \
+    -nostdlib -static -Wl,-e,_start \
+    build/input.s runtime/toyc.S -o build/input-rv64
+qemu-riscv64 ./build/input-rv64
+echo $?
+```
+
+贯穿示例没有标准输出，退出码为 `14`。含有 `getint` 的程序继续通过标准输入重定向提供数据。平台使用课程的 `third_party/toyc/libtoyc.a` 链接；本地脚本默认使用项目运行库，也可通过 `--runtime` 指定其他兼容实现。
+
 ## 评测记录
 
 本地使用课程样例 `task_target/cases20261110.zip`。脚本直接读取 ZIP，对照词法 token 和错误行号序列，以及语法与语义的判定和错误行号序列。[本地验收脚本](tools/check_frontend.py)
@@ -271,3 +420,27 @@ python3 tools/check_frontend.py ./build/compiler task_target/cases20261110.zip
 | 09:05:34 | 语法与语义分析 | `3d9790e` | 希冀连接 GitHub 443 端口超时，尚未执行测试。原 ZIP 本地为 25/25 |
 | 09:10:15 | 语法与语义分析 | `ec29fa8` | 同一无令牌地址成功拉取，24/25，96 分。只省略诊断文字时 `s05` 仍失分 |
 | 09:12:34 | 语法与语义分析 | `088a3b7` | 25/25，`s05` 得 4 分，排行榜 100 分 |
+
+### 任务三本地验证
+
+`check_codegen.py` 直接读取同一份课程 ZIP，为各程序生成汇编，交叉链接后在 QEMU 中运行，逐项比对标准输出、退出码和标准错误。功能程序分别运行 `-asm` 和 `-asm -opt`；性能程序在优化模式下使用原来的三组输入，各组限制 20 秒。加上 `--benchmark` 会在同一环境运行 GCC `-O2` 参考程序，记录逐组时间、比例和档位。
+
+```sh
+python3 tools/check_codegen.py ./build/compiler task_target/cases20261110.zip \
+    --suite all --benchmark --work build-codegen-check
+python3 tools/check_backend_edges.py ./build/compiler --work build-backend-edges
+```
+
+2026-12-01 本地验证环境：WSL Ubuntu、GCC 13.3.0、交叉 GCC 13.3.0、CMake 3.28.3、QEMU 8.2.2。QEMU 在独立测试目录中运行。运行库为项目的 Linux RV64 实现。
+
+| 检查 | 结果 |
+| --- | --- |
+| 课程 20 个功能程序，不优化 | 20/20，输出和退出码一致 |
+| 同一批功能程序，开启优化 | 20/20，输出和退出码一致 |
+| 课程 10 个性能程序、原始 30 组输入 | 30/30，均低于 20 秒 |
+| 新版与 `c2c6a31` 前端输出逐字对照 | 55/55 完全一致 |
+| 补充边界与 ABI 互操作检查 | 40/40 |
+
+补充检查单独保存在 `check_backend_edges.py`，包括短路副作用、递归与尾调用、嵌套循环、负数及整数边界除模、280 参数的大栈帧，以及 GCC 调用 ToyC 和 ToyC 调用 GCC 的互操作验证。它们独立于课程样例计分。
+
+课程性能 README 规定：功能权重为 85%，性能权重为 15%；30 组输入全部通过后，对速度比例 `R = GCC 时间 / 本编译器生成程序时间` 的各组档位分取平均。当前本地性能档位均分为 **99.67**，逐组时间与输出保存在本地 `report.json`；平台结果待希冀评测确认。

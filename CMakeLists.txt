@@ -6,6 +6,9 @@ add_executable(compiler
     src/lexer.cpp
     src/parser.cpp
     src/semantic.cpp
+    src/ir.cpp
+    src/optimize.cpp
+    src/codegen.cpp
 )
 set_target_properties(compiler PROPERTIES
     CXX_STANDARD 17
