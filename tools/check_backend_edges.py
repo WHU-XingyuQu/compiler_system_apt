@@ -39,6 +39,35 @@ int main() {
     putint(total); return total%256;
 }
 """, [b""]
+    yield "linear_expressions_and_mutation", """
+int main() {
+    int a=getint(); int b=getint(); int i=0; int total=0;
+    while (i<17) {
+        int old=a*17+b*3+19;
+        a=a+1;
+        int fresh=a*23+b*7+29;
+        int shared=a+b*2;
+        total=total+old+fresh-(a*7+b*3+11)+shared+shared;
+        b=b-2; i=i+1;
+    }
+    putint(total); return total%256;
+}
+""", [b"3 -7\n", b"-23 41\n"]
+    yield "linear_cancellation", """
+int main() {
+    int a=getint(); int b=getint();
+    int x=(a*13+b*7+19)+(a*23+b*3+29)-(a*36+b*10+48);
+    int y=(a+b*3)-(a+b*7)+(b*4);
+    putint(x); putint(y); return x+y;
+}
+""", [b"17 -31\n", b"-43 29\n"]
+    yield "linear_word_overflow", """
+int main() {
+    int a=getint(); int b=getint();
+    int x=(a*2147483647+b*7+19)+(a*17+b*3+29)-(a*23+b*10+11);
+    putint(x); return 0;
+}
+""", [b"2147483647 -2147483648\n", b"-2147483648 2147483647\n", b"-1 1\n", b"0 0\n"]
     divisors = [-2147483648, -65521, -1024, -33, -32, -31, -7, -3, -2, 1, 2, 3, 7, 31, 32, 33, 1024, 65521]
     operations = "\n".join(f"putint(x / ({d})); putint(x % ({d}));" for d in divisors)
     inputs = [-2147483648, -2147483647, -123456789, -65521, -33, -1, 0, 1, 33, 65521, 123456789, 2147483646, 2147483647]
@@ -70,7 +99,8 @@ def main():
         directory=args.work/name;directory.mkdir(exist_ok=True)
         native_source=directory/"reference.c";native=directory/"reference"
         native_source.write_text("#include <stdio.h>\n"+native_runtime+source,encoding="utf-8")
-        checked(["gcc","-O2",str(native_source),"-o",str(native)])
+        # Match the backend's explicit 32-bit word arithmetic in overflow tests.
+        checked(["gcc","-O2","-fwrapv",str(native_source),"-o",str(native)])
         for optimize in [False,True]:
             generated,_=checked([str(args.compiler),"-asm",*(["-opt"] if optimize else [])],data=source.encode())
             assembly=directory/("opt.s" if optimize else "baseline.s");assembly.write_bytes(generated.stdout)

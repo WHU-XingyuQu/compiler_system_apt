@@ -31,7 +31,7 @@ int main() {
 | 3 | [parser.hpp](src/parser.hpp) · [parser.cpp](src/parser.cpp#L22) · [ast.hpp](src/ast.hpp) | 从 token 构造函数、语句和表达式的 AST，并收集语法诊断 |
 | 4 | [semantic.hpp](src/semantic.hpp) · [semantic.cpp](src/semantic.cpp#L50) | 遍历 AST，检查声明、作用域、类型和控制流，返回语义诊断 |
 | 5 | [ir.hpp](src/ir.hpp) · [ir.cpp](src/ir.cpp) | 将 AST 展开为虚拟寄存器上的三地址指令和控制流 |
-| 6 | [optimize.cpp](src/optimize.cpp) | 常量传播、公共表达式复用、死代码清理、循环不变量外提与范围分析 |
+| 6 | [optimize.cpp](src/optimize.cpp) | 常量传播、公共表达式复用、线性表达式重组、死代码清理、循环不变量外提与范围分析 |
 | 7 | [codegen.hpp](src/codegen.hpp) · [codegen.cpp](src/codegen.cpp) | 分配寄存器和栈槽，按 RV64 ABI 输出汇编 |
 | 本地运行库 | [runtime/toyc.S](runtime/toyc.S) | 用 Linux 系统调用实现 `_start`、`getint` 和 `putint`，用于本地验证 |
 | 构建与验收 | [CMakeLists.txt](CMakeLists.txt) · [check_frontend.py](tools/check_frontend.py) · [check_codegen.py](tools/check_codegen.py) · [check_backend_edges.py](tools/check_backend_edges.py) | 构建 `compiler`，直接读取课程 ZIP，验证输出、退出值和调用约定 |
@@ -331,11 +331,14 @@ for (int reg : uses(i)) live[reg] = true;
 | `simplify()` | 常量折叠、复制传播、代数恒等式和公共表达式复用 | 修改变量时使相关别名和表达式版本失效；只通过已访问的单前驱块继承可用值 |
 | `unreachable()` | 删除常量分支和返回之后不可达的块 | 从入口沿控制流图遍历，只保留可达块 |
 | `deadValues()` | 删除结果未被使用的纯计算 | 使用活跃性结果；保留函数调用等有副作用的指令 |
+| `reassociate()` | 合并线性表达式中同一变量的常数系数 | 只展开同一基本块内单定义、单次使用的结果，确认叶子变量没有被覆盖，按 32 位字运算合并系数 |
 | `emptyCountedLoop()` | 删除结果不再使用的有限计数循环 | 单一条件、单一步长 `+1` 更新、常量界限、无外部可见写入和调用 |
 | `hoist()` | 将循环中不变的计算移到循环头之前 | 结果在整个函数中只有一个定义，操作数在循环内不变；调用保留在原位置 |
 | `operandRanges()` | 根据整数运算和分支边界估计操作数范围 | 控制流汇合取范围并集，循环使用扩宽保证收敛，溢出时回到完整 32 位范围 |
 
 例如 `2 + 3 * 4` 会折叠为立即数 `14`。`if (0)` 对应的块会被清理。循环内只参与死计算的变量先被删除，再检查剩余计数循环是否也满足删除条件。内联暴露的纯计算若只依赖循环外的 `seed`，可以由 `hoist()` 移到循环前计算。
+
+`reassociate()` 把可展开的加、减、常数乘法收集为“寄存器 → 系数”与常量项。例如 `i*17 + i*23 - i*7` 合并为 `i*33`；跨语句保存的中间结果只有在使用一次且其操作数仍有效时才会展开。若 `old = a*17; a = a+1; result = old+a*23;`，`lastWrite` 会发现旧表达式中的 `a` 已被覆盖，保留 `old` 的原值。新形式至少节省两条中间指令才采用，随后清理失去用途的旧计算，再进行循环不变量外提。
 
 范围分析为指令选择提供依据：当被除数已证明非负时，除以二的幂可以用移位，模二的幂可以用按位与。符号未知的二的幂取模先计算低位 `r = x & (|d| - 1)`；`x >= 0` 或 `r == 0` 时直接使用，其他情况减去 `|d|`。例如 `-9 % 8` 先得到低位 `7`，再修正为 `-1`，保持向零截断的余数规则。该分支缩短了非负输入的执行路径。其他常数除法使用乘法、移位和符号修正构造商，取模再按 `余数 = 原数 - 商 × 除数` 计算。
 
@@ -449,9 +452,9 @@ python3 tools/check_backend_edges.py ./build/compiler --work build-backend-edges
 | 同一批功能程序，开启优化 | 20/20，输出和退出码一致 |
 | 课程 10 个性能程序、原始 30 组输入 | 30/30，均低于 20 秒 |
 | 新版与 `c2c6a31` 前端输出逐字对照 | 55/55 完全一致 |
-| 补充边界与 ABI 互操作检查 | 40/40 |
+| 补充边界与 ABI 互操作检查 | 56/56 |
 
-补充检查单独保存在 `check_backend_edges.py`，包括短路副作用、递归与尾调用、嵌套循环、负数及整数边界除模、280 参数的大栈帧，以及 GCC 调用 ToyC 和 ToyC 调用 GCC 的互操作验证。它们独立于课程样例计分。
+补充检查单独保存在 `check_backend_edges.py`，包括短路副作用、递归与尾调用、嵌套循环、线性表达式的变量覆盖与抵消、32 位溢出、负数及整数边界除模、280 参数的大栈帧，以及 GCC 调用 ToyC 和 ToyC 调用 GCC 的互操作验证。溢出检查使用 GCC `-fwrapv` 作为本地字运算参考。这些检查独立于课程样例计分。
 
 课程性能 README 规定：功能权重为 85%，性能权重为 15%；30 组输入全部通过后，对速度比例 `R = GCC 时间 / 本编译器生成程序时间` 的各组档位分取平均。本地性能计时随运行环境变化，逐组时间与输出保存在本地 `report.json`，平台分数以希冀结果为准。
 
@@ -461,5 +464,6 @@ python3 tools/check_backend_edges.py ./build/compiler --work build-backend-edges
 | --- | --- | --- | --- | --- | --- |
 | 23:21:08 | `371d129` | 100 | 96 | 99.4 | 30 组性能输入全部正确，`p04`、`p06`、`p07` 的速度档位扣分 |
 | 23:29:36 | `cbe0e1e` | 100 | 96.33 | 99.45 | 合并结果搬运后功能全通过，继续优化热循环取模的指令选择 |
+| 23:37:02 | `106b872` | 100 | 99 | 99.85 | 符号修正取模使 27 组达到满分档，剩余 `p04` 三组为 90 分档 |
 
 同一版本先前两次提交在 Git Clone 阶段返回 `Empty reply from server`，尚未执行编译。第三次使用 `https://github.com/WHU-XingyuQu/compiler_system_apt main` 成功拉取并评测；该地址形式用于后续重交。

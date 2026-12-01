@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <functional>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -139,6 +140,89 @@ bool deadValues(Function& function) {
     const bool changed = code.size() != function.code.size();
     function.code = std::move(code);
     return changed;
+}
+
+// Reassociate a single-use linear expression tree within one basic block.
+// Coefficients wrap just like RV64 word arithmetic. Mutable leaves must still
+// hold the value that was read by each expanded instruction.
+void reassociate(Function& function) {
+    const auto flow = controlFlow(function);
+    const int registers = function.registers;
+    std::vector<int> definitions(registers), usesCount(registers), definition(registers, -1), lastWrite(registers, -1);
+    auto linear = [](const Instruction& i) {
+        return i.op == Op::Copy || i.op == Op::Add || i.op == Op::Sub || i.op == Op::Neg ||
+               (i.op == Op::Mul && (i.left.isConstant() || i.right.isConstant()));
+    };
+    for (int index = 0; index < static_cast<int>(function.code.size()); ++index) {
+        const auto& i = function.code[index];
+        if (i.dest >= 0) { ++definitions[i.dest]; definition[i.dest] = index; }
+        for (int reg : uses(i)) ++usesCount[reg];
+    }
+    std::vector<Instruction> code;
+    for (int root = 0; root < static_cast<int>(function.code.size()); ++root) {
+        const auto& original = function.code[root];
+        std::map<int, std::int32_t> terms;
+        std::int32_t constant = 0;
+        int oldCost = 0;
+        std::function<bool(Value, int, std::int32_t, int)> collect;
+        std::function<bool(int, std::int32_t, int)> expand;
+        collect = [&](Value value, int readAt, std::int32_t scale, int depth) {
+            if (scale == 0) return true;
+            if (value.isConstant()) { constant = word(constant + std::int64_t{scale} * value.constant); return true; }
+            const int d = definition[value.reg];
+            if (definitions[value.reg] == 1 && usesCount[value.reg] == 1 && d < readAt &&
+                d >= 0 && flow.owner[d] == flow.owner[root] && linear(function.code[d]))
+                return expand(d, scale, depth + 1);
+            if (lastWrite[value.reg] >= readAt) return false;
+            terms[value.reg] = word(terms[value.reg] + std::int64_t{scale});
+            return terms.size() <= 8;
+        };
+        expand = [&](int index, std::int32_t scale, int depth) {
+            if (depth > 32) return false;
+            ++oldCost;
+            const auto& i = function.code[index];
+            if (i.op == Op::Copy) return collect(i.left, index, scale, depth);
+            if (i.op == Op::Neg) return collect(i.left, index, word(-std::int64_t{scale}), depth);
+            if (i.op == Op::Mul) {
+                const auto factor = i.left.isConstant() ? i.left : i.right;
+                return collect(i.left.isConstant() ? i.right : i.left, index,
+                               word(std::int64_t{scale} * factor.constant), depth);
+            }
+            return collect(i.left, index, scale, depth) && collect(i.right, index,
+                i.op == Op::Sub ? word(-std::int64_t{scale}) : scale, depth);
+        };
+        bool valid = linear(original) && expand(root, 1, 0);
+        int newCost = 0, count = 0;
+        for (auto [reg, coefficient] : terms) if (coefficient != 0) {
+            ++count; newCost += coefficient != 1;
+        }
+        newCost += count ? count - 1 + (constant != 0) : 1;
+        if (valid && oldCost - newCost >= 2) {
+            std::vector<Instruction> replacement;
+            auto operation = [&](Op op, Value left, Value right = {}) {
+                Instruction i(op); i.dest = function.registers++; i.left = left; i.right = right;
+                replacement.push_back(i); return Value::temporary(i.dest);
+            };
+            Value result = Value::immediate(0);
+            bool first = true;
+            for (auto [reg, coefficient] : terms) if (coefficient != 0) {
+                Value term = Value::temporary(reg);
+                if (coefficient == -1) term = operation(Op::Neg, term);
+                else if (coefficient != 1) term = operation(Op::Mul, term, Value::immediate(coefficient));
+                result = first ? term : operation(Op::Add, result, term); first = false;
+            }
+            if (first) result = Value::immediate(constant);
+            else if (constant != 0) result = operation(Op::Add, result, Value::immediate(constant));
+            if (replacement.empty()) {
+                Instruction copy(Op::Copy); copy.dest = original.dest; copy.left = result; code.push_back(copy);
+            } else {
+                replacement.back().dest = original.dest;
+                code.insert(code.end(), replacement.begin(), replacement.end());
+            }
+        } else code.push_back(original);
+        if (original.dest >= 0) lastWrite[original.dest] = root;
+    }
+    function.code = std::move(code);
 }
 
 // Remove a finite, side-effect-free counted loop when none of its definitions
@@ -334,6 +418,8 @@ void optimize(Function& function) {
         changed |= emptyCountedLoop(function);
         if (!changed) break;
     }
+    reassociate(function);
+    deadValues(function);
     for (int pass = 0; pass < 20 && hoist(function); ++pass) {}
     for (int pass = 0; pass < 4; ++pass) {
         simplify(function); unreachable(function);
