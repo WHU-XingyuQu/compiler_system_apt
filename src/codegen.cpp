@@ -244,6 +244,20 @@ private:
                 const auto mask = magnitude - 1;
                 if (mask <= 2047) line("andi t0, " + source + ", " + std::to_string(mask));
                 else { line("li t1, " + std::to_string(mask)); line("and t0, " + source + ", t1"); }
+            } else if (i.op == Op::Rem && (magnitude & (magnitude - 1)) == 0) {
+                // Low bits are already the answer for nonnegative inputs. A
+                // negative, nonzero residue needs one subtraction to obey
+                // truncation toward zero, independent of the divisor's sign.
+                const auto mask = magnitude - 1;
+                const auto done = ".L_toyc_" + function_->name + "_rem_" + std::to_string(index);
+                if (mask <= 2047) line("andi t0, " + source + ", " + std::to_string(mask));
+                else { line("li t1, " + std::to_string(mask)); line("and t0, " + source + ", t1"); }
+                line("bge " + source + ", zero, " + done);
+                line("beq t0, zero, " + done);
+                const auto correction = -static_cast<std::int64_t>(magnitude);
+                if (small(static_cast<int>(correction))) line("addiw t0, t0, " + std::to_string(correction));
+                else { line("li t1, " + std::to_string(correction)); line("addw t0, t0, t1"); }
+                rawLine(done + ":");
             } else {
                 constantDivision(source, divisor, ranges_[index].low >= 0);
                 if (i.op == Op::Rem) {
